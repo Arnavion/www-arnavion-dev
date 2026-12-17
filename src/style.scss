@@ -125,6 +125,41 @@ code.sourceCode.diff span.va {
 	color: green;
 }
 
+table {
+	border-collapse: collapse;
+	margin: 1em;
+}
+
+th, td {
+	border: 1px solid var(--border-color);
+	padding: 0.5em;
+	text-align: center;
+	white-space: nowrap;
+}
+
+.inset-table-container {
+	align-items: flex-start;
+	display: flex;
+	flex-wrap: wrap;
+	gap: 20px;
+}
+
+.inset-table-container {
+	align-items: flex-start;
+	display: flex;
+	flex-wrap: wrap;
+	gap: 20px;
+}
+
+.inset-table-container > table {
+	flex: 0 auto;
+}
+
+.inset-table-container > div {
+	flex: 1 10em;
+	min-width: 0;
+}
+
 /*
 Firefox's reader mode stupidly picks the first element that contains the string "author" in its text content,
 and moves it from its right place in the page to the top as a byline.

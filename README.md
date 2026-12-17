@@ -14,6 +14,10 @@ zypper in --no-recommends pandoc sassc
 ./build.sh
 ```
 
+```sh
+inotifywait --event CLOSE_WRITE --monitor --recursive ./src | while read -r line; do echo "[$line]"; while read -r -t 1 line_; do :; done; ./build.sh; done
+```
+
 
 # Deploy locally
 
