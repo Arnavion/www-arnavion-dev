@@ -184,140 +184,65 @@ echo 'OK'
 
 
 if [ "${1:-}" = 'publish' ]; then
-	AZURE_WWW_RESOURCE_GROUP_NAME='arnavion-dev-www'
-	AZURE_WWW_STORAGE_ACCOUNT_NAME='wwwarnaviondev'
-	AZURE_WWW_CDN_PROFILE_NAME='cdn-profile'
-	AZURE_WWW_CDN_ENDPOINT_NAME='www-arnavion-dev'
-	AZURE_WWW_CDN_ENDPOINT_LOCATION='westus'
+	AWS_WWW_NAME='www-arnavion-dev'
+	AWS_WWW_BUCKET_NAME='www-arnavion-dev'
+	AWS_WWW_HOSTNAME='www.arnavion.dev'
 
-	AZURE_WWW_STORAGE_ACCOUNT_CONNECTION_STRING="$(
-		az storage account show-connection-string \
-			--resource-group "$AZURE_WWW_RESOURCE_GROUP_NAME" --name "$AZURE_WWW_STORAGE_ACCOUNT_NAME" \
-			--query connectionString --output tsv
+	distribution_id="$(
+		aws cloudfront list-distributions \
+			--query "DistributionList.Items[?Aliases.Items && contains(Aliases.Items, '$AWS_WWW_HOSTNAME')].Id | [0]" --output text
 	)"
 
-	AZURE_SUBSCRIPTION_ID="$(az account show --query id --output tsv)"
+	response_headers_policy_id="$(
+		aws cloudfront list-response-headers-policies \
+			--type custom \
+			--query "ResponseHeadersPolicyList.Items[?ResponseHeadersPolicy.ResponseHeadersPolicyConfig.Name == '$AWS_WWW_NAME'].ResponseHeadersPolicy.Id | [0]" --output text
+	)"
 
 	# Strip trailing newline to match the HTML output
 	css_sha256="$(<<< "$css" head -c -1 | openssl dgst -binary -sha256 | base64 -w 0)"
 
-	cdn_endpoint_delivery_policy_rules="$(jq --null-input --compact-output \
-		--arg CSP "default-src 'none'; media-src 'self'; style-src 'sha256-$css_sha256'" \
-		'[{
-			"order": 0,
-			"name": "Global",
-			"conditions": [],
-			"actions": [{
-				"name": "ModifyResponseHeader",
-				"parameters": {
-					"typeName": "DeliveryRuleHeaderActionParameters",
-					"headerAction": "Append",
-					"headerName": "access-control-allow-origin",
-					"value": "*"
-				}
-			}, {
-				"name": "ModifyResponseHeader",
-				"parameters": {
-					"typeName": "DeliveryRuleHeaderActionParameters",
-					"headerAction": "Append",
-					"headerName": "content-security-policy",
-					"value": $CSP
-				}
-			}]
-		}, {
-			"order": 1,
-			"name": "RedirectToWWW",
-			"conditions": [{
-				"name": "RequestHeader",
-				"parameters": {
-					"typeName": "DeliveryRuleRequestHeaderConditionParameters",
-					"selector": "host",
-					"operator": "Equal",
-					"matchValues": ["arnavion.dev"],
-					"transforms": ["Lowercase"]
-				}
-			}, {
-				"name": "UrlPath",
-				"parameters": {
-					"typeName": "DeliveryRuleUrlPathMatchConditionParameters",
-					"operator": "BeginsWith",
-					"negateCondition": true,
-					"matchValues": ["/.well-known/"]
-				}
-			}],
-			"actions": [{
-				"name": "UrlRedirect",
-				"parameters": {
-					"typeName": "DeliveryRuleUrlRedirectActionParameters",
-					"customHostname": "www.arnavion.dev",
-					"destinationProtocol": "Https",
-					"redirectType": "PermanentRedirect"
-				}
-			}]
-		}, {
-			"order": 2,
-			"name": "ContentTypeWellKnownMatrix",
-			"conditions": [{
-				"name": "UrlPath",
-				"parameters": {
-					"typeName": "DeliveryRuleUrlPathMatchConditionParameters",
-					"operator": "Equal",
-					"matchValues": [
-						"/.well-known/matrix/client",
-						"/.well-known/matrix/server"
-					]
-				}
-			}],
-			"actions": [{
-				"name": "ModifyResponseHeader",
-				"parameters": {
-					"typeName": "DeliveryRuleHeaderActionParameters",
-					"headerAction": "Overwrite",
-					"headerName": "content-type",
-					"value": "application/json"
-				}
-			}]
-		}, {
-			"order": 3,
-			"name": "ContentTypeBlogFeed",
-			"conditions": [{
-				"name": "UrlPath",
-				"parameters": {
-					"typeName": "DeliveryRuleUrlPathMatchConditionParameters",
-					"operator": "Equal",
-					"matchValues": ["/blog/index.xml"]
-				}
-			}],
-			"actions": [{
-				"name": "ModifyResponseHeader",
-				"parameters": {
-					"typeName": "DeliveryRuleHeaderActionParameters",
-					"headerAction": "Overwrite",
-					"headerName": "content-type",
-					"value": "application/atom+xml"
-				}
-			}]
-		}]'
-	)"
-
-	for pattern in '.well-known/*' 'index.html' 'blog/*'; do
-		az storage blob delete-batch \
-			--connection-string "$AZURE_WWW_STORAGE_ACCOUNT_CONNECTION_STRING" \
-			--source '$web' \
-			--pattern "$pattern" \
-			--verbose
+	# Update the CloudFront functions
+	for event_type in 'viewer-request' 'viewer-response'; do
+		function_etag="$(
+			aws cloudfront update-function \
+				--name "$AWS_WWW_NAME-$event_type" \
+				--if-match "$(aws cloudfront describe-function --name "$AWS_WWW_NAME-$event_type" --query ETag --output text)" \
+				--function-config 'Comment=,Runtime=cloudfront-js-2.0' \
+				--function-code "fileb://$PWD/cloudfront-$event_type.js" \
+				--query ETag --output text
+		)"
+		aws cloudfront publish-function \
+			--name "$AWS_WWW_NAME-$event_type" \
+			--if-match "$function_etag" >/dev/null
 	done
 
-	az storage blob upload-batch \
-		--connection-string "$AZURE_WWW_STORAGE_ACCOUNT_CONNECTION_STRING" \
-		--source "$PWD/out" --destination '$web' --type block \
-		--verbose
+	# Update the CSP in the response headers policy
+	response_headers_policy_config="$(
+		aws cloudfront get-response-headers-policy-config \
+			--id "$response_headers_policy_id" \
+			--query ResponseHeadersPolicyConfig --output json |
+			jq \
+				--compact-output \
+				--arg CSP "default-src 'none'; media-src 'self'; style-src 'sha256-$css_sha256'" \
+				'
+					.SecurityHeadersConfig |= with_entries(select(.value != {})) |
+					.SecurityHeadersConfig.ContentSecurityPolicy.ContentSecurityPolicy = $CSP
+				'
+	)"
+	aws cloudfront update-response-headers-policy \
+		--id "$response_headers_policy_id" \
+		--if-match "$(aws cloudfront get-response-headers-policy-config --id "$response_headers_policy_id" --query ETag --output text)" \
+		--response-headers-policy-config "$response_headers_policy_config" >/dev/null
 
-	az resource update \
-		--ids "/subscriptions/${AZURE_SUBSCRIPTION_ID}/resourceGroups/${AZURE_WWW_RESOURCE_GROUP_NAME}/providers/Microsoft.Cdn/profiles/${AZURE_WWW_CDN_PROFILE_NAME}/endpoints/${AZURE_WWW_CDN_ENDPOINT_NAME}" \
-		--set "properties.deliveryPolicy.rules=$cdn_endpoint_delivery_policy_rules"
+	aws s3 sync "$PWD/out" "s3://$AWS_WWW_BUCKET_NAME" \
+		--delete \
+		--exclude '*' \
+		--include 'index.html' \
+		--include 'blog/*' --exclude 'blog/index.xml'
+	aws s3 cp "$PWD/out/blog/index.xml" "s3://$AWS_WWW_BUCKET_NAME/blog/index.xml" --content-type 'application/xml'
+	aws s3 sync "$PWD/out/.well-known/matrix" "s3://$AWS_WWW_BUCKET_NAME/.well-known/matrix" --delete --content-type 'application/json'
+	aws s3 sync "$PWD/out/.well-known/openpgpkey" "s3://$AWS_WWW_BUCKET_NAME/.well-known/openpgpkey" --delete --content-type 'application/octet-stream'
 
-	az cdn endpoint purge \
-		--resource-group "$AZURE_WWW_RESOURCE_GROUP_NAME" --profile-name "$AZURE_WWW_CDN_PROFILE_NAME" --name "$AZURE_WWW_CDN_ENDPOINT_NAME" \
-		--content-paths '/*'
+	aws cloudfront create-invalidation --distribution-id "$distribution_id" --paths '/*' >/dev/null
 fi
